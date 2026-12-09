@@ -5,10 +5,12 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
+
+const FILE_CHUNK_SIZE: usize = 256;
 
 const CYAN: &str = "\x1b[36m";
 const GREEN: &str = "\x1b[32m";
@@ -35,15 +37,33 @@ Options:
 Quote globs to expand them here instead of in the shell: cargo quickclean '*'
 ";
 
-#[derive(Clone, PartialEq, Eq, Hash)]
 struct Search {
     path: PathBuf,
     states: Vec<usize>,
+    verified_dir: bool,
 }
 
-struct Removal {
-    path: PathBuf,
+struct RemovalJob {
+    root: PathBuf,
     display: PathBuf,
+    bytes: AtomicU64,
+    errors: Mutex<Vec<String>>,
+}
+
+struct DirNode {
+    job: Arc<RemovalJob>,
+    path: PathBuf,
+    parent: Option<Arc<DirNode>>,
+    bytes: u64,
+    remaining: AtomicUsize,
+}
+
+enum RemovalWork {
+    Dir(Arc<DirNode>),
+    Files {
+        parent: Arc<DirNode>,
+        entries: Vec<(PathBuf, u64)>,
+    },
 }
 
 #[derive(Clone)]
@@ -54,11 +74,12 @@ struct RemovalStatus {
 
 struct WorkState {
     search: VecDeque<Search>,
-    removals: VecDeque<Removal>,
-    seen_search: HashSet<Search>,
+    removals: VecDeque<Arc<RemovalJob>>,
+    removal_work: VecDeque<RemovalWork>,
+    seen_search: HashSet<(PathBuf, Vec<usize>)>,
     seen_targets: HashSet<PathBuf>,
     active_search: usize,
-    active_removals: Vec<RemovalStatus>,
+    active_removals: Vec<Arc<RemovalJob>>,
     removed: Vec<RemovalStatus>,
     errors: Vec<String>,
     total: usize,
@@ -69,8 +90,11 @@ struct WorkState {
 struct Shared {
     // Component sequences end with an empty component; index 0 means discovery.
     patterns: Vec<Vec<u8>>,
+    dedup_search: bool,
     state: Mutex<WorkState>,
     wake: Condvar,
+    done_lock: Mutex<usize>,
+    done_wake: Condvar,
     next_stage: AtomicUsize,
     process_id: u32,
 }
@@ -165,6 +189,7 @@ fn main() {
         .map(|path| absolute_path(path, &current_directory))
         .collect::<Vec<_>>();
     let mut patterns = vec![Vec::new()];
+    let mut seen_patterns = HashMap::<Vec<Vec<u8>>, usize>::new();
     let mut roots = HashMap::<PathBuf, Vec<usize>>::new();
     for path in paths {
         let path = absolute_path(path, &current_directory);
@@ -197,7 +222,7 @@ fn main() {
                 }
                 let mut components = pattern
                     .split(|byte| *byte == b'/')
-                    .filter(|component| !component.is_empty())
+                    .filter(|component| !component.is_empty() && *component != b".")
                     .map(<[u8]>::to_vec)
                     .collect::<Vec<_>>();
                 while components.last().is_some_and(|component| component == b"**") {
@@ -209,9 +234,13 @@ fn main() {
                     states.clear();
                     states.push(0);
                 } else if states.first() != Some(&0) {
-                    states.push(patterns.len());
-                    patterns.extend(components);
-                    patterns.push(Vec::new());
+                    let start = *seen_patterns.entry(components).or_insert_with_key(|components| {
+                        let start = patterns.len();
+                        patterns.extend(components.iter().cloned());
+                        patterns.push(Vec::new());
+                        start
+                    });
+                    states.push(start);
                 }
                 continue;
             };
@@ -233,15 +262,36 @@ fn main() {
     }
     let search = roots
         .into_iter()
-        .map(|(path, states)| Search { path, states })
+        .map(|(path, mut states)| {
+            states.sort_unstable();
+            states.dedup();
+            Search {
+                path,
+                states,
+                verified_dir: false,
+            }
+        })
         .collect::<VecDeque<_>>();
-    let seen_search = search.iter().cloned().collect();
+    let dedup_search = !(search.len() == 1 && search[0].states == [0]);
+    let seen_search = if dedup_search {
+        search
+            .iter()
+            .map(|item| (item.path.clone(), item.states.clone()))
+            .collect()
+    } else {
+        HashSet::new()
+    };
 
+    let lane_count = thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
     let shared = Shared {
         patterns,
+        dedup_search,
         state: Mutex::new(WorkState {
             search,
             removals: VecDeque::new(),
+            removal_work: VecDeque::new(),
             seen_search,
             seen_targets: HashSet::new(),
             active_search: 0,
@@ -253,12 +303,11 @@ fn main() {
             failed: false,
         }),
         wake: Condvar::new(),
+        done_lock: Mutex::new(lane_count),
+        done_wake: Condvar::new(),
         next_stage: AtomicUsize::new(0),
         process_id: process::id(),
     };
-    let lane_count = thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1);
     let live = io::stdout().is_terminal();
     let terminal_width = env::var("COLUMNS")
         .ok()
@@ -268,12 +317,21 @@ fn main() {
         .unwrap_or(79);
     thread::scope(|scope| {
         let lanes = (0..lane_count)
-            .map(|_| scope.spawn(|| run(&shared, hidden, dry, no_size, live, &ignores)))
+            .map(|_| {
+                scope.spawn(|| {
+                    run(&shared, hidden, dry, no_size, live, &ignores);
+                    let mut remaining = shared.done_lock.lock().unwrap();
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        shared.done_wake.notify_all();
+                    }
+                })
+            })
             .collect::<Vec<_>>();
         if live {
             let mut rendered_lines = 0;
             loop {
-                let finished = lanes.iter().all(|lane| lane.is_finished());
+                let finished = *shared.done_lock.lock().unwrap() == 0;
                 let (found, deleting, removed, errors, total, complete) = {
                     let mut state = shared.state.lock().unwrap();
                     (
@@ -282,7 +340,14 @@ fn main() {
                             .iter()
                             .map(|removal| removal.display.clone())
                             .collect::<Vec<_>>(),
-                        state.active_removals.clone(),
+                        state
+                            .active_removals
+                            .iter()
+                            .map(|job| RemovalStatus {
+                                path: job.display.clone(),
+                                bytes: job.bytes.load(Ordering::Relaxed),
+                            })
+                            .collect::<Vec<_>>(),
                         state.removed.clone(),
                         std::mem::take(&mut state.errors),
                         state.total,
@@ -344,7 +409,11 @@ fn main() {
                 if finished {
                     break;
                 }
-                thread::sleep(Duration::from_millis(100));
+                let remaining = shared.done_lock.lock().unwrap();
+                let _ = shared
+                    .done_wake
+                    .wait_timeout_while(remaining, Duration::from_millis(100), |count| *count != 0)
+                    .unwrap();
             }
         }
         for lane in lanes {
@@ -384,123 +453,36 @@ fn main() {
 fn run(shared: &Shared, hidden: bool, dry: bool, no_size: bool, live: bool, ignores: &[PathBuf]) {
     loop {
         let mut state = shared.state.lock().unwrap();
-        while state.removals.is_empty()
+        while state.removal_work.is_empty()
+            && state.removals.is_empty()
             && state.search.is_empty()
             && (state.active_search != 0 || !state.active_removals.is_empty())
         {
             state = shared.wake.wait(state).unwrap();
         }
-        if let Some(removal) = state.removals.pop_front() {
-            state.active_removals.push(RemovalStatus {
-                path: removal.display.clone(),
-                bytes: 0,
-            });
+        if let Some(work) = state.removal_work.pop_front() {
             drop(state);
-
-            let mut bytes = 0_u64;
-            let mut published_bytes = 0_u64;
-            let mut errors = Vec::new();
-            let mut pending = vec![removal.path.clone()];
-            let mut directories = Vec::new();
-            while let Some(path) = pending.pop() {
-                let metadata = match fs::symlink_metadata(&path) {
-                    Ok(metadata) => metadata,
-                    Err(error) => {
-                        errors.push(format!("cannot inspect {}: {error}", path.display()));
-                        continue;
-                    }
-                };
-                if metadata.is_dir() {
-                    match fs::read_dir(&path) {
-                        Ok(entries) => {
-                            for entry in entries {
-                                match entry {
-                                    Ok(entry) => pending.push(entry.path()),
-                                    Err(error) => errors.push(format!(
-                                        "cannot read an entry in {}: {error}",
-                                        path.display()
-                                    )),
-                                }
-                            }
-                            directories.push((path, allocated_size(&metadata)));
-                        }
-                        Err(error) => {
-                            errors.push(format!("cannot read {}: {error}", path.display()))
-                        }
-                    }
-                } else {
-                    let result = if dry { Ok(()) } else { fs::remove_file(&path) };
-                    match result {
-                        Ok(()) => bytes = bytes.saturating_add(allocated_size(&metadata)),
-                        Err(error) => {
-                            errors.push(format!("cannot remove {}: {error}", path.display()))
-                        }
-                    }
-                }
-                if live && !no_size && bytes.saturating_sub(published_bytes) >= 1024 * 1024 {
-                    shared
-                        .state
-                        .lock()
-                        .unwrap()
-                        .active_removals
-                        .iter_mut()
-                        .find(|active| active.path == removal.display)
-                        .unwrap()
-                        .bytes = bytes;
-                    published_bytes = bytes;
+            match work {
+                RemovalWork::Dir(node) => process_removal_dir(node, shared, dry, no_size, live),
+                RemovalWork::Files { parent, entries } => {
+                    remove_files(&parent.job, entries);
+                    finish_dir_ref(parent, shared, dry, no_size, live);
                 }
             }
-            for (path, directory_bytes) in directories.into_iter().rev() {
-                let result = if dry { Ok(()) } else { fs::remove_dir(&path) };
-                match result {
-                    Ok(()) => bytes = bytes.saturating_add(directory_bytes),
-                    Err(error) => errors.push(format!("cannot remove {}: {error}", path.display())),
-                }
-            }
-
-            let action = if errors.is_empty() {
-                if dry { "would clean" } else { "cleaned" }
-            } else {
-                "partially cleaned"
-            };
-            if !live {
-                if no_size {
-                    println!("{action}: {}", removal.display.display());
-                } else {
-                    println!(
-                        "{action} -{}: {}",
-                        format_size(bytes),
-                        removal.display.display()
-                    );
-                }
-            }
-
-            let failed = !errors.is_empty();
-            let mut state = shared.state.lock().unwrap();
-            if live {
-                state.errors.extend(errors);
-            } else {
-                for error in errors {
-                    eprintln!("cargo quickclean: {error}");
-                }
-            }
-            state.failed |= failed;
-            state.complete += usize::from(!failed);
-            let active = state
-                .active_removals
-                .iter()
-                .position(|active| active.path == removal.display)
-                .unwrap();
-            state.active_removals.remove(active);
-            state.removed.push(RemovalStatus {
-                path: removal.display,
-                bytes,
-            });
-            drop(state);
-            shared.wake.notify_all();
             continue;
         }
-        let Some(Search { path, states }) = state.search.pop_front() else {
+        if let Some(job) = state.removals.pop_front() {
+            state.active_removals.push(Arc::clone(&job));
+            drop(state);
+            start_removal_job(job, shared, dry, no_size, live);
+            continue;
+        }
+        let Some(Search {
+            path,
+            states,
+            verified_dir,
+        }) = state.search.pop_front()
+        else {
             break;
         };
         state.active_search += 1;
@@ -515,31 +497,32 @@ fn run(shared: &Shared, hidden: bool, dry: bool, no_size: bool, live: bool, igno
             if ignores.iter().any(|ignore| path.starts_with(ignore)) {
                 break 'search;
             }
-            let metadata = match fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    errors.push(format!("cannot inspect {}: {error}", path.display()));
+            if !verified_dir {
+                let metadata = match fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        errors.push(format!("cannot inspect {}: {error}", path.display()));
+                        break 'search;
+                    }
+                };
+                if metadata.file_type().is_symlink() {
                     break 'search;
                 }
-            };
-            if metadata.file_type().is_symlink() {
-                break 'search;
-            }
-            if metadata.is_file() {
-                if discovery && path.file_name() == Some(OsStr::new("Cargo.toml")) {
-                    let candidate = path.parent().unwrap_or(Path::new(".")).join("target");
-                    if fs::symlink_metadata(&candidate).is_ok_and(|metadata| {
-                        metadata.is_dir() || metadata.file_type().is_symlink()
-                    }) {
-                        target = Some((candidate, false));
+                if metadata.is_file() {
+                    if discovery && path.file_name() == Some(OsStr::new("Cargo.toml")) {
+                        let candidate = path.parent().unwrap_or(Path::new(".")).join("target");
+                        if fs::symlink_metadata(&candidate).is_ok_and(|metadata| {
+                            metadata.is_dir() || metadata.file_type().is_symlink()
+                        }) {
+                            target = Some((candidate, false));
+                        }
                     }
+                    break 'search;
                 }
-                break 'search;
+                if !metadata.is_dir() {
+                    break 'search;
+                }
             }
-            if !metadata.is_dir() {
-                break 'search;
-            }
-            let is_project = path.join("Cargo.toml").is_file();
             if discovery {
                 let stale = is_stale(&path);
                 let is_target = stale
@@ -547,22 +530,62 @@ fn run(shared: &Shared, hidden: bool, dry: bool, no_size: bool, live: bool, igno
                         && path
                             .parent()
                             .is_some_and(|parent| parent.join("Cargo.toml").is_file()));
-                let candidate = if is_target {
-                    path.clone()
-                } else {
-                    path.join("target")
-                };
-                if is_target
-                    || (is_project
-                        && fs::symlink_metadata(&candidate).is_ok_and(|metadata| {
-                            metadata.is_dir() || metadata.file_type().is_symlink()
-                        }))
-                {
-                    target = Some((candidate, stale));
-                }
                 if is_target {
+                    target = Some((path.clone(), stale));
                     break 'search;
                 }
+            } else if states.iter().all(|&state| {
+                let pattern = &shared.patterns[state];
+                is_literal_pattern(pattern) && bytes_to_os_str(pattern).is_some()
+            }) {
+                let mut grouped: Vec<(&[u8], Vec<usize>)> = Vec::new();
+                for &state in &states {
+                    let literal = shared.patterns[state].as_slice();
+                    if let Some((_, group)) = grouped.iter_mut().find(|(key, _)| *key == literal) {
+                        group.push(state);
+                    } else {
+                        grouped.push((literal, vec![state]));
+                    }
+                }
+                for (literal, group) in grouped {
+                    let entry_path = path.join(bytes_to_os_str(literal).unwrap());
+                    if ignores.iter().any(|ignore| entry_path.starts_with(ignore)) {
+                        continue;
+                    }
+                    match fs::symlink_metadata(&entry_path) {
+                        Ok(metadata) if metadata.is_dir() => {
+                            let mut child_states = Vec::new();
+                            for state in group {
+                                if shared.patterns[state + 1].is_empty() {
+                                    child_states.clear();
+                                    child_states.push(0);
+                                    break;
+                                }
+                                child_states.push(state + 1);
+                            }
+                            child_states.sort_unstable();
+                            child_states.dedup();
+                            children.push(Search {
+                                path: entry_path,
+                                states: child_states,
+                                verified_dir: true,
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            ) => {}
+                        Err(error) => {
+                            errors.push(format!(
+                                "cannot inspect {}: {error}",
+                                entry_path.display()
+                            ));
+                        }
+                    }
+                }
+                break 'search;
             }
 
             let entries = match fs::read_dir(&path) {
@@ -572,6 +595,10 @@ fn run(shared: &Shared, hidden: bool, dry: bool, no_size: bool, live: bool, igno
                     break 'search;
                 }
             };
+            let check_project =
+                discovery || states.iter().any(|&state| shared.patterns[state] == b"**");
+            let mut is_project = false;
+            let mut target_entry: Option<(PathBuf, bool)> = None;
             for entry in entries {
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -583,58 +610,71 @@ fn run(shared: &Shared, hidden: bool, dry: bool, no_size: bool, live: bool, igno
                         continue;
                     }
                 };
-                let name = entry.file_name();
-                let entry_path = entry.path();
-                if discovery && name == "target" && is_project {
-                    continue;
-                }
                 let file_type = match entry.file_type() {
                     Ok(file_type) => file_type,
                     Err(error) => {
-                        errors.push(format!("cannot inspect {}: {error}", entry_path.display()));
+                        errors.push(format!(
+                            "cannot inspect {}: {error}",
+                            entry.path().display()
+                        ));
                         continue;
                     }
                 };
+                let name = entry.file_name();
+                let name_bytes = name.as_encoded_bytes();
+                if check_project
+                    && name_bytes == b"Cargo.toml"
+                    && (file_type.is_file() || (file_type.is_symlink() && entry.path().is_file()))
+                {
+                    is_project = true;
+                    continue;
+                }
+                if check_project && name_bytes == b"target" {
+                    if file_type.is_dir() || (discovery && file_type.is_symlink()) {
+                        target_entry = Some((entry.path(), file_type.is_dir()));
+                    }
+                    continue;
+                }
                 if !file_type.is_dir() {
                     continue;
                 }
-                let hidden_name = !hidden && name.as_encoded_bytes().starts_with(b".");
-                let stale = is_stale(&entry_path);
-                let mut child_states = Vec::new();
-                for &state in &states {
-                    let recursive = shared.patterns[state] == b"**";
-                    let next = state + usize::from(recursive);
-                    let value = &shared.patterns[next];
-                    if recursive
-                        && !hidden_name
-                        && !stale
-                        && !(name == "target" && is_project)
-                    {
-                        child_states.push(state);
-                    }
-                    if hidden_name && !value.starts_with(b".") && !(discovery && stale) {
-                        continue;
-                    }
-                    if !value.is_empty() && !matches_name(value, name.as_encoded_bytes()) {
-                        continue;
-                    }
-                    if value.is_empty() || shared.patterns[next + 1].is_empty() {
-                        // Discovery subsumes every other match in this subtree.
-                        child_states.clear();
-                        child_states.push(0);
-                        break;
-                    }
-                    child_states.push(next + 1);
-                }
+                let child_states =
+                    next_child_states(shared, &states, name_bytes, discovery, hidden, false);
                 if child_states.is_empty() {
                     continue;
                 }
-                child_states.sort_unstable();
-                child_states.dedup();
+                let entry_path = entry.path();
+                if ignores.iter().any(|ignore| entry_path.starts_with(ignore)) {
+                    continue;
+                }
                 children.push(Search {
                     path: entry_path,
                     states: child_states,
+                    verified_dir: true,
                 });
+            }
+            if let Some((target_path, is_dir)) = target_entry {
+                if is_project && discovery {
+                    target = Some((target_path, false));
+                } else if is_dir {
+                    let child_states = next_child_states(
+                        shared,
+                        &states,
+                        b"target",
+                        discovery,
+                        hidden,
+                        is_project,
+                    );
+                    if !child_states.is_empty()
+                        && !ignores.iter().any(|ignore| target_path.starts_with(ignore))
+                    {
+                        children.push(Search {
+                            path: target_path,
+                            states: child_states,
+                            verified_dir: true,
+                        });
+                    }
+                }
             }
         }
 
@@ -642,6 +682,9 @@ fn run(shared: &Shared, hidden: bool, dry: bool, no_size: bool, live: bool, igno
             let Some((target, stale)) = target else {
                 break 'target;
             };
+            if ignores.iter().any(|ignore| target.starts_with(ignore)) {
+                break 'target;
+            }
             {
                 let mut state = shared.state.lock().unwrap();
                 if !state.seen_targets.insert(target.clone()) {
@@ -719,10 +762,12 @@ fn run(shared: &Shared, hidden: bool, dry: bool, no_size: bool, live: bool, igno
             };
 
             let mut state = shared.state.lock().unwrap();
-            state.removals.push_back(Removal {
+            state.removals.push_back(Arc::new(RemovalJob {
+                root: path,
                 display: target,
-                path,
-            });
+                bytes: AtomicU64::new(0),
+                errors: Mutex::new(Vec::new()),
+            }));
             drop(state);
             shared.wake.notify_one();
         }
@@ -737,15 +782,380 @@ fn run(shared: &Shared, hidden: bool, dry: bool, no_size: bool, live: bool, igno
             }
         }
         state.failed |= failed;
-        for child in children {
-            if state.seen_search.insert(child.clone()) {
-                state.search.push_back(child);
+        if shared.dedup_search {
+            for child in children {
+                if state
+                    .seen_search
+                    .insert((child.path.clone(), child.states.clone()))
+                {
+                    state.search.push_back(child);
+                }
             }
+        } else {
+            state.search.extend(children);
         }
         state.active_search -= 1;
         drop(state);
         shared.wake.notify_all();
     }
+}
+
+fn start_removal_job(
+    job: Arc<RemovalJob>,
+    shared: &Shared,
+    dry: bool,
+    no_size: bool,
+    live: bool,
+) {
+    let metadata = match fs::symlink_metadata(&job.root) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            job.errors
+                .lock()
+                .unwrap()
+                .push(format!("cannot inspect {}: {error}", job.root.display()));
+            finish_job(&job, shared, dry, no_size, live);
+            return;
+        }
+    };
+    if !metadata.is_dir() {
+        let result = if dry {
+            Ok(())
+        } else {
+            fs::remove_file(&job.root)
+        };
+        match result {
+            Ok(()) => {
+                if !no_size {
+                    job.bytes
+                        .fetch_add(allocated_size(&metadata), Ordering::Relaxed);
+                }
+            }
+            Err(error) => {
+                job.errors
+                    .lock()
+                    .unwrap()
+                    .push(format!("cannot remove {}: {error}", job.root.display()));
+            }
+        }
+        finish_job(&job, shared, dry, no_size, live);
+        return;
+    }
+    let root_node = Arc::new(DirNode {
+        job: Arc::clone(&job),
+        path: job.root.clone(),
+        parent: None,
+        bytes: if no_size {
+            0
+        } else {
+            allocated_size(&metadata)
+        },
+        remaining: AtomicUsize::new(1),
+    });
+    process_removal_dir(root_node, shared, dry, no_size, live);
+}
+
+fn process_removal_dir(
+    mut node: Arc<DirNode>,
+    shared: &Shared,
+    dry: bool,
+    no_size: bool,
+    live: bool,
+) {
+    loop {
+        let entries = match fs::read_dir(&node.path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                node.job
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .push(format!("cannot read {}: {error}", node.path.display()));
+                match node.parent.clone() {
+                    Some(parent) => finish_dir_ref(parent, shared, dry, no_size, live),
+                    None => finish_job(&node.job, shared, dry, no_size, live),
+                }
+                return;
+            }
+        };
+
+        let mut subdirs = Vec::new();
+        let mut files = Vec::new();
+        let mut local_bytes = 0_u64;
+        let mut local_errors = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    local_errors.push(format!(
+                        "cannot read an entry in {}: {error}",
+                        node.path.display()
+                    ));
+                    continue;
+                }
+            };
+            if no_size {
+                let file_type = match entry.file_type() {
+                    Ok(file_type) => file_type,
+                    Err(error) => {
+                        local_errors.push(format!(
+                            "cannot inspect {}: {error}",
+                            entry.path().display()
+                        ));
+                        continue;
+                    }
+                };
+                if file_type.is_dir() {
+                    subdirs.push(Arc::new(DirNode {
+                        job: Arc::clone(&node.job),
+                        path: entry.path(),
+                        parent: Some(Arc::clone(&node)),
+                        bytes: 0,
+                        remaining: AtomicUsize::new(1),
+                    }));
+                } else if !dry {
+                    files.push((entry.path(), 0));
+                }
+            } else {
+                let metadata = match entry.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        local_errors.push(format!(
+                            "cannot inspect {}: {error}",
+                            entry.path().display()
+                        ));
+                        continue;
+                    }
+                };
+                let entry_bytes = allocated_size(&metadata);
+                if metadata.is_dir() {
+                    subdirs.push(Arc::new(DirNode {
+                        job: Arc::clone(&node.job),
+                        path: entry.path(),
+                        parent: Some(Arc::clone(&node)),
+                        bytes: entry_bytes,
+                        remaining: AtomicUsize::new(1),
+                    }));
+                } else if dry {
+                    local_bytes = local_bytes.saturating_add(entry_bytes);
+                } else {
+                    files.push((entry.path(), entry_bytes));
+                }
+            }
+        }
+        if local_bytes != 0 {
+            node.job.bytes.fetch_add(local_bytes, Ordering::Relaxed);
+        }
+        if !local_errors.is_empty() {
+            node.job.errors.lock().unwrap().extend(local_errors);
+        }
+
+        let local_subdir = subdirs.pop();
+        let mut remote_work = Vec::new();
+        for subdir in subdirs {
+            remote_work.push(RemovalWork::Dir(subdir));
+        }
+        let local_files = if files.len() > FILE_CHUNK_SIZE {
+            let mut rest = files.split_off(FILE_CHUNK_SIZE);
+            while !rest.is_empty() {
+                let take = rest.len().min(FILE_CHUNK_SIZE);
+                let chunk = rest.split_off(rest.len() - take);
+                remote_work.push(RemovalWork::Files {
+                    parent: Arc::clone(&node),
+                    entries: chunk,
+                });
+            }
+            files
+        } else {
+            files
+        };
+
+        let extra = remote_work.len() + usize::from(local_subdir.is_some());
+        if extra != 0 {
+            node.remaining.fetch_add(extra, Ordering::Relaxed);
+        }
+        if !remote_work.is_empty() {
+            let count = remote_work.len();
+            let mut state = shared.state.lock().unwrap();
+            state.removal_work.extend(remote_work);
+            drop(state);
+            if count == 1 {
+                shared.wake.notify_one();
+            } else {
+                shared.wake.notify_all();
+            }
+        }
+
+        if !local_files.is_empty() {
+            remove_files(&node.job, local_files);
+        }
+        finish_dir_ref(node, shared, dry, no_size, live);
+
+        match local_subdir {
+            Some(next) => node = next,
+            None => return,
+        }
+    }
+}
+
+fn remove_files(job: &RemovalJob, entries: Vec<(PathBuf, u64)>) {
+    let mut bytes = 0_u64;
+    let mut errors = Vec::new();
+    for (path, entry_bytes) in entries {
+        match fs::remove_file(&path) {
+            Ok(()) => bytes = bytes.saturating_add(entry_bytes),
+            Err(error) => {
+                errors.push(format!("cannot remove {}: {error}", path.display()));
+            }
+        }
+    }
+    if bytes != 0 {
+        job.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+    if !errors.is_empty() {
+        job.errors.lock().unwrap().extend(errors);
+    }
+}
+
+fn finish_dir_ref(
+    mut node: Arc<DirNode>,
+    shared: &Shared,
+    dry: bool,
+    no_size: bool,
+    live: bool,
+) {
+    loop {
+        if node.remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        let result = if dry {
+            Ok(())
+        } else {
+            fs::remove_dir(&node.path)
+        };
+        match result {
+            Ok(()) => {
+                if node.bytes != 0 {
+                    node.job.bytes.fetch_add(node.bytes, Ordering::Relaxed);
+                }
+            }
+            Err(error) => {
+                node.job
+                    .errors
+                    .lock()
+                    .unwrap()
+                    .push(format!("cannot remove {}: {error}", node.path.display()));
+            }
+        }
+        match node.parent.clone() {
+            Some(parent) => node = parent,
+            None => {
+                finish_job(&node.job, shared, dry, no_size, live);
+                return;
+            }
+        }
+    }
+}
+
+fn finish_job(job: &Arc<RemovalJob>, shared: &Shared, dry: bool, no_size: bool, live: bool) {
+    let bytes = job.bytes.load(Ordering::Relaxed);
+    let errors = std::mem::take(&mut *job.errors.lock().unwrap());
+    let failed = !errors.is_empty();
+    let action = if !failed {
+        if dry { "would clean" } else { "cleaned" }
+    } else {
+        "partially cleaned"
+    };
+    if !live {
+        if no_size {
+            println!("{action}: {}", job.display.display());
+        } else {
+            println!("{action} -{}: {}", format_size(bytes), job.display.display());
+        }
+    }
+
+    let mut state = shared.state.lock().unwrap();
+    if live {
+        state.errors.extend(errors);
+    } else {
+        for error in errors {
+            eprintln!("cargo quickclean: {error}");
+        }
+    }
+    state.failed |= failed;
+    state.complete += usize::from(!failed);
+    let active = state
+        .active_removals
+        .iter()
+        .position(|active| Arc::ptr_eq(active, job))
+        .unwrap();
+    state.active_removals.remove(active);
+    state.removed.push(RemovalStatus {
+        path: job.display.clone(),
+        bytes,
+    });
+    drop(state);
+    shared.wake.notify_all();
+}
+
+fn next_child_states(
+    shared: &Shared,
+    states: &[usize],
+    name: &[u8],
+    discovery: bool,
+    hidden: bool,
+    is_project: bool,
+) -> Vec<usize> {
+    let hidden_name = !hidden && name.starts_with(b".");
+    let stale = name.starts_with(b".cargo-quickclean-");
+    if discovery {
+        if hidden_name && !stale {
+            return Vec::new();
+        }
+        return vec![0];
+    }
+    let mut child_states = Vec::new();
+    for &state in states {
+        let recursive = shared.patterns[state] == b"**";
+        let next = state + usize::from(recursive);
+        let value = &shared.patterns[next];
+        if recursive && !hidden_name && !stale && (!is_project || name != b"target") {
+            child_states.push(state);
+        }
+        if hidden_name && !value.starts_with(b".") {
+            continue;
+        }
+        if !value.is_empty() && !matches_name(value, name) {
+            continue;
+        }
+        if value.is_empty() || shared.patterns[next + 1].is_empty() {
+            // Discovery subsumes every other match in this subtree.
+            child_states.clear();
+            child_states.push(0);
+            break;
+        }
+        child_states.push(next + 1);
+    }
+    child_states.sort_unstable();
+    child_states.dedup();
+    child_states
+}
+
+fn is_literal_pattern(pattern: &[u8]) -> bool {
+    !pattern.is_empty()
+        && pattern != b".."
+        && !pattern.iter().any(|byte| matches!(byte, b'*' | b'?'))
+}
+
+#[cfg(unix)]
+fn bytes_to_os_str(bytes: &[u8]) -> Option<&OsStr> {
+    use std::os::unix::ffi::OsStrExt;
+    Some(OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn bytes_to_os_str(bytes: &[u8]) -> Option<&OsStr> {
+    std::str::from_utf8(bytes).ok().map(OsStr::new)
 }
 
 fn absolute_path(path: PathBuf, current_directory: &Path) -> PathBuf {
@@ -791,7 +1201,7 @@ fn matches_name(pattern: &[u8], name: &[u8]) -> bool {
 
 fn is_stale(path: &Path) -> bool {
     path.file_name()
-        .is_some_and(|name| name.to_string_lossy().starts_with(".cargo-quickclean-"))
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b".cargo-quickclean-"))
 }
 
 #[cfg(unix)]
